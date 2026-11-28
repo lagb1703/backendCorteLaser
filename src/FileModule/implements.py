@@ -168,7 +168,7 @@ class DxfAdapter(GeometriesAdapter[Geometry]):
             p_path = path.make_path(line)
             vertices = list(p_path.flattening(distance=0.1))
             stringLines.append(MultiLineString([LineString(vertices)]))
-        for i, line in enumerate(msp.query("*[layer=='BEND_EXTENT,Defpoints']")):
+        for i, line in enumerate(msp.query("*[layer=='BEND_EXTENT' | layer=='Defpoints']")):
             p_path = path.make_path(line)
             vertices = list(p_path.flattening(distance=0.1))
             line = LineString(vertices)
