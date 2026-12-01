@@ -1,0 +1,38 @@
+services:
+  postgres:
+    image: postgres:17.12-trixie
+    container_name: cortelaser-copy-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${DB_NAME:-cortelaser_1v0m}
+      POSTGRES_USER: ${DB_USER:-cortelaser_1v0m_user}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - db_data:/var/lib/postgresql/data
+      - ./backup/backup.sql:/docker-entrypoint-initdb.d/10-restore.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  backend:
+    build: .
+    container_name: cortelaser-backend
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DB_HOST: postgres
+      DB_PORT: 5432
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  db_data:
+    name: cortelaser-copy-pgdata

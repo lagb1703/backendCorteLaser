@@ -1,0 +1,36 @@
+# Local virtualenv
+bin/
+include/
+lib/
+lib64
+share/
+pyvenv.cfg
+
+# Python cache & test artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Git & IDE
+.git/
+.gitignore
+.vscode/
+
+# Secrets & environment
+.env
+.env.*
+src/FileModule/credenciales/credentials.json
+
+# Non-runtime files
+backup/
+examples/
+tests/
+AGENTS.md
+Dockerfile
+compose.yaml
+.dockerignore
+.lock
+gpt
