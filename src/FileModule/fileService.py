@@ -14,6 +14,8 @@ from typing import Any
 from src.FileModule.dtos import FileDb, PriceResponse
 from src.utils.PostgresClient import PostgresClient, get_postgres_client
 from io import BytesIO
+from pathlib import PurePath
+from starlette.concurrency import run_in_threadpool
 import hashlib
 import logging
 from asyncpg.exceptions import UniqueViolationError  # type: ignore
@@ -81,6 +83,25 @@ class FileService:
             self.__logger.info(str(e))
             raise
 
+    @staticmethod
+    def extensionOf(name: str) -> str:
+        """The file extension, lower case and without the dot ('PIEZA.v2.DXF' -> 'dxf')."""
+        return PurePath(name).suffix.lower().lstrip(".")
+
+    def __originalKeys(self, fileInfo: FileDb) -> list[str]:
+        """Storage names of the original file, the current one first.
+
+        Uploads before the extension fix were stored under the second dotted
+        part of the name ('a.b.dxf' -> 'md5.b'); they are still looked up.
+        """
+        keys = [f"{fileInfo.md5}.{self.extensionOf(fileInfo.name)}"]
+        parts = fileInfo.name.split(".")
+        if len(parts) > 1:
+            legacy = f"{fileInfo.md5}.{parts[1]}"
+            if legacy not in keys:
+                keys.append(legacy)
+        return keys
+
     async def saveFile(self, file: UploadFile, user: UserToken) -> str | int:
         try:
             if file.filename is None:
@@ -90,8 +111,20 @@ class FileService:
                         ":description", "Nombre no valido"
                     ),
                 )
+            extension = self.extensionOf(file.filename)
             fileBytes: bytes = await file.read()
-            geo = self.__creator.createGeometry(file.filename.split(".")[-1], fileBytes)
+            try:
+                geo = await run_in_threadpool(
+                    self.__creator.createGeometry, extension, fileBytes
+                )
+                geometryBytes: bytes = await run_in_threadpool(geo.save)
+            except ValueError:
+                raise
+            except Exception as e:
+                self.__logger.exception("No se pudo procesar %s", file.filename)
+                raise ValueError(
+                    ExceptionsEnum.UNREADABLE_DXF.value.replace(":description", str(e))
+                ) from e
             fileInfo = FileDb(
                 id=None,
                 name=file.filename,
@@ -103,17 +136,17 @@ class FileService:
             id = await self.__saveFileInfo(fileInfo, user)
             self.__storage.upload(
                 fileBytes,
-                f"{fileInfo.md5}.{file.filename.split('.')[1]}",
+                f"{fileInfo.md5}.{extension}",
                 FolderName.ORIGINAL.value,
             )
             self.__storage.upload(
-                geo.save(), f"{fileInfo.md5}.wkb", FolderName.WKB.value
+                geometryBytes, f"{fileInfo.md5}.wkb", FolderName.WKB.value
             )
             return id
         except ValueError as e:
             raise HTTPException(400, str(e))
         except UniqueViolationError as e:
-            print(e)
+            self.__logger.info(str(e))
             raise HTTPException(
                 status_code=409, detail=ExceptionsEnum.DUPLICATED_FILE.value
             )
@@ -122,11 +155,17 @@ class FileService:
 
     async def getFile(self, id: str | int, user: UserToken) -> StreamingResponse:
         fileInfo = await self.getFileInfo(id, user)
-        file: bytes = self.__storage.download(
-            f"{fileInfo.md5}.{fileInfo.name.split('.')[1]}", FolderName.ORIGINAL.value
-        )
+        file: bytes | None = None
+        keys = self.__originalKeys(fileInfo)
+        for index, key in enumerate(keys):
+            try:
+                file = self.__storage.download(key, FolderName.ORIGINAL.value)
+                break
+            except HTTPException:
+                if index == len(keys) - 1:
+                    raise
         return StreamingResponse(
-            BytesIO(file),
+            BytesIO(file or b""),
             media_type="application/octet-stream",
             headers={"Content-Disposition": f"attachment; filename={fileInfo.name}"},
         )
@@ -134,53 +173,55 @@ class FileService:
     async def deleteFile(self, id: str | int, user: UserToken) -> None:
         fileInfo = await self.getFileInfo(id, user)
         await self.__deleteFileInfo(id)
-        self.__storage.delete(f"{fileInfo.md5}.dxf", FolderName.ORIGINAL.value)
-        self.__storage.delete(f"{fileInfo.md5}.wkb", FolderName.WKB.value)
+        for key in self.__originalKeys(fileInfo):
+            if self.__deleteBlob(key, FolderName.ORIGINAL.value):
+                break
+        self.__deleteBlob(f"{fileInfo.md5}.wkb", FolderName.WKB.value)
+
+    def __deleteBlob(self, name: str, folder: str) -> bool:
+        try:
+            self.__storage.delete(name, folder)
+            return True
+        except Exception as e:
+            self.__logger.warning("No se pudo borrar %s/%s: %s", folder, name, e)
+            return False
+
+    async def __geometry(self, fileInfo: FileDb):
+        fileWBT: bytes = self.__storage.download(
+            f"{fileInfo.md5}.wkb", FolderName.WKB.value
+        )
+        return await run_in_threadpool(self.__creator.createGeometry, "wkb", fileWBT)
+
+    async def __export(
+        self, id: str | int, user: UserToken, format: str, mediaType: str
+    ) -> StreamingResponse:
+        fileInfo = await self.getFileInfo(id, user)
+        try:
+            geo = await self.__geometry(fileInfo)
+            content: bytes = await run_in_threadpool(geo.export, format)
+        except HTTPException:
+            raise
+        except Exception:
+            self.__logger.exception("No se pudo exportar %s a %s", fileInfo.name, format)
+            raise HTTPException(
+                422, ExceptionsEnum.EXPORT_FAILED.value.replace(":file", fileInfo.name)
+            )
+        return StreamingResponse(
+            content=BytesIO(content),
+            media_type=mediaType,
+            headers={
+                "Content-Disposition": f"attachment; filename={fileInfo.name}.{format}"
+            },
+        )
 
     async def getImage(self, id: str | int, user: UserToken) -> StreamingResponse:
-        fileInfo = await self.getFileInfo(id, user)
-        fileWBT: bytes = self.__storage.download(
-            f"{fileInfo.md5}.wkb", FolderName.WKB.value
-        )
-        geo = self.__creator.createGeometry("wkb", fileWBT)
-        image = geo.export("png")
-        return StreamingResponse(
-            content=BytesIO(image),
-            media_type="image/png",
-            headers={
-                "Content-Disposition": f"attachment; filename={fileInfo.name}.png"
-            },
-        )
+        return await self.__export(id, user, "png", "image/png")
 
     async def getOBJ(self, id: str | int, user: UserToken) -> StreamingResponse:
-        fileInfo = await self.getFileInfo(id, user)
-        fileWBT: bytes = self.__storage.download(
-            f"{fileInfo.md5}.wkb", FolderName.WKB.value
-        )
-        geo = self.__creator.createGeometry("wkb", fileWBT)
-        image = geo.export("obj")
-        return StreamingResponse(
-            content=BytesIO(image),
-            media_type="model/obj",
-            headers={
-                "Content-Disposition": f"attachment; filename={fileInfo.name}.obj"
-            },
-        )
+        return await self.__export(id, user, "obj", "model/obj")
 
     async def getGbl(self, id: str | int, user: UserToken) -> StreamingResponse:
-        fileInfo = await self.getFileInfo(id, user)
-        fileWBT: bytes = self.__storage.download(
-            f"{fileInfo.md5}.wkb", FolderName.WKB.value
-        )
-        geo = self.__creator.createGeometry("wkb", fileWBT)
-        image = geo.export("glb")
-        return StreamingResponse(
-            content=BytesIO(image),
-            media_type="model/gltf-binary",
-            headers={
-                "Content-Disposition": f"attachment; filename={fileInfo.name}.glb"
-            },
-        )
+        return await self.__export(id, user, "glb", "model/gltf-binary")
 
     async def getAllUserInfoFiles(self, user: UserToken) -> list[FileDb]:
         try:
@@ -191,7 +232,7 @@ class FileService:
                 result.append(FileDb.model_validate(r))
             return result
         except Exception as e:
-            print(str(e))
+            self.__logger.info(str(e))
             raise HTTPException(500, "")
 
     async def getPrice(
@@ -203,11 +244,9 @@ class FileService:
         user: UserToken,
     ) -> PriceResponse:
         fileInfo = await self.getFileInfo(id, user)
-        fileWBT: bytes = self.__storage.download(
-            f"{fileInfo.md5}.wkb", FolderName.WKB.value
-        )
-        geo = self.__creator.createGeometry("wkb", fileWBT)
-        perimeter = geo.getPerimeter()
+        geo = await self.__geometry(fileInfo)
+        perimeter: float = await run_in_threadpool(geo.getPerimeter)
+        bends: int = await run_in_threadpool(geo.getBendCount)
         minX, minY, maxX, maxY = geo.getMinimumRectangle()
         area = (maxX - minX) * (maxY - minY)
         material = await self.__materialService.getMaterialById(materialId)
@@ -224,7 +263,7 @@ class FileService:
             perimeter=perimeter,
             speed=thickness.speed,
             amount=amount,
-            blends=0,
+            blends=bends,
             mtPrice=thickness.mtPrice,
         )
         price = await self.__costService.getPrice(p)

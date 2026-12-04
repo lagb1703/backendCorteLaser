@@ -194,8 +194,9 @@ def test_glb_exporter_folds_a_diagonal_bend_on_its_own_line():
     scene = trimesh.load(BytesIO(GlbExporter().export(geometries)), file_type="glb")
     local = np.asarray(scene.graph.transforms.edge_data[("father", "son0")]["matrix"])
 
-    # local X follows the 45 degree bend, not the world axes
-    assert np.allclose(local[:3, 0], [np.sqrt(0.5), np.sqrt(0.5), 0.0])
+    # local X follows the 45 degree bend, not the world axes; both halves are
+    # the same size, so which one is the father only decides the sign
+    assert np.allclose(np.abs(local[:3, 0]), [np.sqrt(0.5), np.sqrt(0.5), 0.0])
 
     rotateX90 = trimesh.transformations.rotation_matrix(np.pi / 2, [1, 0, 0])
     # every point of the bend line itself stays put while the flap folds
@@ -308,3 +309,28 @@ def test_analyzer_rejects_unsupported_export_format():
 
     with pytest.raises(ValueError, match="Unsupported export format: xyz"):
         analyzer.export("xyz")
+
+
+def test_glb_exporter_folds_a_wrapping_flap_upwards():
+    """A flap whose tail runs back past its own bend line still folds up.
+
+    Most of this flap lies below the hinge line, so judging its side from the
+    whole piece put it on local -Y and a positive angle folded it down.
+    """
+    geometries = gpd.GeoSeries(
+        [
+            Polygon(
+                [(0, -100), (10, -100), (10, 10), (20, 10), (20, -40), (30, -40), (30, 12), (0, 12)]
+            ),
+            MultiLineString([LineString([(0, 10), (10, 10)])]),
+        ]
+    )
+
+    scene = trimesh.load(BytesIO(GlbExporter().export(geometries)), file_type="glb")
+    local = np.asarray(scene.graph.transforms.edge_data[("father", "son0")]["matrix"])
+    rotateX90 = trimesh.transformations.rotation_matrix(np.pi / 2, [1, 0, 0])
+
+    # a point of the flap just past the hinge, in the son's own frame
+    onFlap = np.linalg.inv(local) @ np.asarray([5.0, 11.0, 0.005, 1.0])
+    assert onFlap[1] > 0
+    assert (local @ rotateX90 @ onFlap)[2] > 0.5

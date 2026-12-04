@@ -5,7 +5,28 @@ class ExceptionsEnum(Enum):
     FILE_NOT_FOUND = "El archivo :file no fue encontrado"
     DUPLICATED_FILE = "El archivo ya ha sido subido anteriormente"
     NOT_AUTHORIZED = "No tienes permiso para acceder a este recurso"
-    
+    NO_CONTOURS = "El archivo no contiene contornos cerrados para cortar"
+    UNREADABLE_DXF = "No se pudo leer el archivo DXF: :description"
+    DWG_FILE = "El archivo es un DWG renombrado; expórtalo como DXF"
+    UNKNOWN_UNITS = "El archivo usa una unidad de medida desconocida (:units)"
+    TOO_COMPLEX = "El archivo es demasiado complejo para procesarlo"
+    UNSUPPORTED_EXTENSION = "Formato de archivo no soportado: :extension"
+    EXPORT_FAILED = "No se pudo generar la vista del archivo :file"
+
+
+class DxfLayers(Enum):
+    """Layer names, upper-cased, that carry bend information.
+
+    Every other layer holds cutting profiles. Fusion 360 writes BEND and
+    BEND_EXTENT, Inventor writes the IV_* names, and some exporters put the bend
+    zone lines on Defpoints.
+    """
+
+    BEND = ("BEND", "IV_BEND", "IV_BEND_DOWN", "DOBLEZ", "DOBLECES", "PLIEGUE", "PLIEGUES")
+    BEND_EXTENT = ("BEND_EXTENT", "IV_TANGENT", "DEFPOINTS")
+    IGNORED = ("IV_ARC_CENTERS",)
+
+
 class FolderName(Enum):
     ORIGINAL = "original"
     WKB = "WKB"

@@ -29,6 +29,9 @@ services:
       DB_PORT: 5432
     ports:
       - "8000:8000"
+    volumes:
+      # the GCS key stays out of the image; mounted read-only at the same path .env uses
+      - ${GOOGLE_APPLICATION_CREDENTIALS:?Set GOOGLE_APPLICATION_CREDENTIALS in .env}:${GOOGLE_APPLICATION_CREDENTIALS}:ro
     depends_on:
       postgres:
         condition: service_healthy

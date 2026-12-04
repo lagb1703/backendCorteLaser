@@ -1,28 +1,13 @@
-from dataclasses import dataclass
 from io import BytesIO
 from math import atan2
 
 import geopandas as gpd
 import numpy as np
 import trimesh  # type: ignore
-from shapely import LineString, Point, Polygon
-from shapely.ops import unary_union
+from shapely import Point, Polygon
 
 from src.FileModule.exporters.meshExporter import MeshExporter
-
-
-@dataclass
-class Hinge:
-    """The edge two pieces share after a bend line cut them apart."""
-
-    firstPiece: int
-    secondPiece: int
-    pivot: np.ndarray
-    axis: np.ndarray
-    lineIndex: int
-    # The bend line this hinge lies on, or the shared edge itself when the cut
-    # cannot be traced back to one.
-    axisLine: LineString
+from src.FileModule.sheetBuilder import Hinge, SheetBuilder
 
 
 class GlbExporter(MeshExporter):
@@ -38,25 +23,16 @@ class GlbExporter(MeshExporter):
 
     sheetThickness = 0.01
     pivotHeight = sheetThickness / 2
-    epsilon = 1e-9
 
     def export(self, geometries: gpd.GeoSeries) -> bytes:
-        polygonList, linesList = self.splitGeometries(geometries)
-        solidPolygons = self.buildSolidPolygons(polygonList)
-        # Only the first geometry of each group is the bend line; the rest mark
-        # the extent of its bend zone and must not cut the part.
-        bendAxes = [lineString.geoms[0] for lineString in linesList if lineString.geoms]
-        allLines = unary_union(bendAxes) if bendAxes else None
-
+        model = SheetBuilder().build(geometries)
         scene = trimesh.Scene()
         counters = {"father": 0, "son": 0}
 
-        for partIndex, solidPolygon in enumerate(solidPolygons):
-            pieces = self.splitSolidPolygon(solidPolygon, allLines)
-            if not pieces:
+        for partIndex, part in enumerate(model.parts):
+            if not part.pieces:
                 continue
-            hinges = self.__buildHinges(pieces, bendAxes)
-            self.__addPartNodes(scene, partIndex, pieces, hinges, counters)
+            self.__addPartNodes(scene, partIndex, part.pieces, part.hinges, counters)
 
         buffer = BytesIO()
         scene.export(buffer, file_type="glb")
@@ -124,10 +100,9 @@ class GlbExporter(MeshExporter):
                     if childPiece in visited:
                         continue
 
-                    axis = self.__orientAxis(
-                        hinge.axis, hinge.pivot, pieces[childPiece]
-                    )
-                    frame = self.__hingeFrame(hinge.pivot, axis)
+                    pivot = self.__pivot(hinge)
+                    axis = self.__orientAxis(hinge, pieces[childPiece])
+                    frame = self.__hingeFrame(pivot, axis)
                     # Both frames are expressed in world space, so cancelling
                     # the parent's leaves the child's matrix relative to it.
                     localMatrix = np.linalg.inv(frames[parentPiece]) @ frame
@@ -148,6 +123,7 @@ class GlbExporter(MeshExporter):
                         frame,
                         self.__bendExtras(
                             hinge,
+                            pivot,
                             axis,
                             partIndex,
                             occurrence,
@@ -167,15 +143,9 @@ class GlbExporter(MeshExporter):
         frame: np.ndarray,
         extras: dict[str, object],
     ) -> None:
-        vertices: list[tuple[float, ...]] = self.ringCoordinates(piece.exterior)
-        ringEnds = [len(vertices)]
-        for interior in piece.interiors:
-            vertices.extend(self.ringCoordinates(interior))
-            ringEnds.append(len(vertices))
-        if not vertices:
+        mesh = self.polygonMesh(piece)
+        if mesh is None:
             return
-
-        mesh = self.createExtrudedMesh(vertices, ringEnds)
         # Bake the mesh into its own frame, so that localMatrix @ meshLocal
         # puts every vertex back where the flat sheet had it.
         mesh.apply_transform(np.linalg.inv(frame))
@@ -188,72 +158,10 @@ class GlbExporter(MeshExporter):
             metadata=extras,
         )
 
-    def __buildHinges(
-        self, pieces: list[Polygon], bendAxes: list[LineString]
-    ) -> list[Hinge]:
-        hinges: list[Hinge] = []
-        for firstIndex in range(len(pieces)):
-            for secondIndex in range(firstIndex + 1, len(pieces)):
-                sharedEdge = self.__sharedEdge(pieces[firstIndex], pieces[secondIndex])
-                if sharedEdge is None:
-                    continue
-                axis = self.__edgeDirection(sharedEdge)
-                if axis is None:
-                    continue
-                middle = sharedEdge.interpolate(0.5, normalized=True)
-                pivot = np.array(
-                    [middle.x, middle.y, self.pivotHeight], dtype=np.float64
-                )
-                lineIndex = self.__bendLineOf(middle, bendAxes)
-                hinges.append(
-                    Hinge(
-                        firstIndex,
-                        secondIndex,
-                        pivot,
-                        axis,
-                        lineIndex,
-                        bendAxes[lineIndex] if lineIndex >= 0 else sharedEdge,
-                    )
-                )
-        return hinges
-
-    def __bendLineOf(self, middle: Point, bendAxes: list[LineString]) -> int:
-        """Which bend line the shared edge was cut along, -1 when none of them.
-
-        The edge is a piece of that line, so its middle sits on it; anything
-        further away is a cut this exporter did not make from a bend.
-        """
-        if not bendAxes:
-            return -1
-        closest = min(range(len(bendAxes)), key=lambda i: bendAxes[i].distance(middle))
-        return closest if bendAxes[closest].distance(middle) <= self.epsilon else -1
-
-    def __sharedEdge(
-        self, firstPiece: Polygon, secondPiece: Polygon
-    ) -> LineString | None:
-        shared = firstPiece.boundary.intersection(secondPiece.boundary)
-        if shared.is_empty or shared.length <= self.epsilon:
-            return None
-        if isinstance(shared, LineString):
-            return shared
-        # A corner touch adds points to the intersection; keep the longest line.
-        segments = [
-            geometry
-            for geometry in getattr(shared, "geoms", [])
-            if isinstance(geometry, LineString) and geometry.length > self.epsilon
-        ]
-        return max(segments, key=lambda segment: segment.length) if segments else None
-
-    def __edgeDirection(self, sharedEdge: LineString) -> np.ndarray | None:
-        coordinates = list(sharedEdge.coords)
-        start = np.asarray(coordinates[0][:2], dtype=np.float64)
-        end = np.asarray(coordinates[-1][:2], dtype=np.float64)
-        direction = end - start
-        length = float(np.linalg.norm(direction))
-        if length <= self.epsilon:
-            return None
+    def __pivot(self, hinge: Hinge) -> np.ndarray:
         return np.array(
-            [direction[0] / length, direction[1] / length, 0.0], dtype=np.float64
+            [float(hinge.pivot[0]), float(hinge.pivot[1]), self.pivotHeight],
+            dtype=np.float64,
         )
 
     def __hingeFrame(self, pivot: np.ndarray, axis: np.ndarray) -> np.ndarray:
@@ -265,21 +173,31 @@ class GlbExporter(MeshExporter):
         frame[:3, 3] = pivot
         return frame
 
-    def __orientAxis(
-        self, axis: np.ndarray, pivot: np.ndarray, childPiece: Polygon
-    ) -> np.ndarray:
-        # Keep the folded piece on the left of the axis, so that a positive
-        # angle always folds upwards whatever direction the DXF drew the line.
+    def __orientAxis(self, hinge: Hinge, childPiece: Polygon) -> np.ndarray:
+        """Keep the folded piece on the left of the axis.
+
+        Then a positive angle always folds upwards whatever direction the DXF
+        drew the line. The side is read just off the hinge, because a piece can
+        wrap around and have most of its area on the other side of the line.
+        """
+        axis = hinge.axis
+        normal = np.array([-axis[1], axis[0]], dtype=np.float64)
+        step = min(1e-4, max(hinge.edge.length / 4, 1e-7))
+        middle = hinge.edge.interpolate(0.5, normalized=True)
+        left = Point(middle.x + normal[0] * step, middle.y + normal[1] * step)
+        right = Point(middle.x - normal[0] * step, middle.y - normal[1] * step)
+        if childPiece.contains(left):
+            return axis
+        if childPiece.contains(right):
+            return -axis
         reference = childPiece.representative_point()
-        relative = np.array(
-            [reference.x - pivot[0], reference.y - pivot[1]], dtype=np.float64
-        )
-        crossProduct = axis[0] * relative[1] - axis[1] * relative[0]
+        crossProduct = axis[0] * (reference.y - middle.y) - axis[1] * (reference.x - middle.x)
         return -axis if crossProduct < 0 else axis
 
     def __bendExtras(
         self,
         hinge: Hinge,
+        pivot: np.ndarray,
         axis: np.ndarray,
         partIndex: int,
         occurrence: int,
@@ -304,7 +222,7 @@ class GlbExporter(MeshExporter):
             "occurrence": int(occurrence),
             "start": start,
             "end": end,
-            "bendPivot": [float(value) for value in hinge.pivot],
+            "bendPivot": [float(value) for value in pivot],
             "axis": [float(value) for value in axis],
         }
 

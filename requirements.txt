@@ -42,6 +42,7 @@ MarkupSafe==3.0.2
 matplotlib==3.10.7
 mapbox_earcut==2.0.0
 mdurl==0.1.2
+networkx==3.7
 numpy==2.3.3
 packaging==25.0
 pandas==2.3.3
@@ -68,6 +69,7 @@ rich==14.1.0
 rich-toolkit==0.15.1
 rignore==0.6.4
 rsa==4.9.1
+scipy==1.18.1
 sentry-sdk==2.38.0
 shapely==2.1.2
 trimesh==4.6.6

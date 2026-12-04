@@ -16,6 +16,10 @@ class GeometriesAnalyzer(ABC):
         pass
 
     @abstractmethod
+    def getBendCount(self) -> int:
+        pass
+
+    @abstractmethod
     def export(self, format: str) -> bytes:
         pass
 
