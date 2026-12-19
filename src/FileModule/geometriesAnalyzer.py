@@ -1,5 +1,7 @@
 from abc import ABC, abstractmethod
 
+from src.FileModule.foldNodes import FoldNode
+
 
 class GeometriesAnalyzer(ABC):
 
@@ -17,6 +19,10 @@ class GeometriesAnalyzer(ABC):
 
     @abstractmethod
     def getBendCount(self) -> int:
+        pass
+
+    @abstractmethod
+    def getFoldNodes(self) -> list[FoldNode]:
         pass
 
     @abstractmethod

@@ -116,6 +116,80 @@ class TestPaymentRouter:
             app.dependency_overrides.clear()
 
     @pytest.mark.asyncio
+    async def test_make_payment_with_bend_angles(self, mock_payment_service, mock_security):
+        app.dependency_overrides[get_payment_service] = lambda: mock_payment_service
+        app.dependency_overrides[get_security] = lambda: mock_security
+        try:
+            transport = ASGITransport(app=app)
+            async with AsyncClient(transport=transport, base_url="http://test") as client:
+                response = await client.post(
+                    "/api/payment/",
+                    json={
+                        "acceptance_token": "test_token",
+                        "accept_personal_auth": "test_auth",
+                        "payment_method": {"type": "CARD", "token": "card_token"},
+                        "card": {
+                            "number": "4242424242424242",
+                            "cvc": "789",
+                            "exp_month": "12",
+                            "exp_year": "29",
+                            "card_holder": "Test User"
+                        },
+                        "items": [{
+                            "materialId": "1", "thicknessId": "1", "fileId": "1", "amount": 1,
+                            "bends": [{"part": 0, "bendLineIndex": 0, "occurrence": 0, "angle": 90}]
+                        }],
+                        "billing": {
+                            "name": "Test User",
+                            "email": "test@example.com",
+                            "identification": "12345678"
+                        }
+                    },
+                    headers={"Authorization": "Bearer test_token"}
+                )
+                assert response.status_code == 200
+                payment = mock_payment_service.makePayment.call_args.args[0]
+                assert payment.items[0].bends[0].angle == 90
+        finally:
+            app.dependency_overrides.clear()
+
+    @pytest.mark.asyncio
+    async def test_make_payment_rejects_an_invalid_bend_angle(self, mock_payment_service, mock_security):
+        app.dependency_overrides[get_payment_service] = lambda: mock_payment_service
+        app.dependency_overrides[get_security] = lambda: mock_security
+        try:
+            transport = ASGITransport(app=app)
+            async with AsyncClient(transport=transport, base_url="http://test") as client:
+                response = await client.post(
+                    "/api/payment/",
+                    json={
+                        "acceptance_token": "test_token",
+                        "accept_personal_auth": "test_auth",
+                        "payment_method": {"type": "CARD", "token": "card_token"},
+                        "card": {
+                            "number": "4242424242424242",
+                            "cvc": "789",
+                            "exp_month": "12",
+                            "exp_year": "29",
+                            "card_holder": "Test User"
+                        },
+                        "items": [{
+                            "materialId": "1", "thicknessId": "1", "fileId": "1", "amount": 1,
+                            "bends": [{"part": 0, "bendLineIndex": 0, "occurrence": 0, "angle": 270}]
+                        }],
+                        "billing": {
+                            "name": "Test User",
+                            "email": "test@example.com",
+                            "identification": "12345678"
+                        }
+                    },
+                    headers={"Authorization": "Bearer test_token"}
+                )
+                assert response.status_code == 422
+        finally:
+            app.dependency_overrides.clear()
+
+    @pytest.mark.asyncio
     async def test_protected_endpoint_without_auth(self):
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://test") as client:

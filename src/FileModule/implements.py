@@ -1,6 +1,7 @@
 from src.FileModule.geometriesAnalyzer import GeometriesAnalyzer
 from src.FileModule.geometriesAdapter import GeometriesAdapter
 from src.FileModule.dxfReader import DxfReader
+from src.FileModule.foldNodes import FoldNode, buildFoldNodes
 from src.FileModule.sheetBuilder import SheetBuilder, SheetModel
 from shapely import (
     Polygon,
@@ -71,6 +72,10 @@ class ShapelyAnalyzer(GeometriesAnalyzer):
 
     def getBendCount(self) -> int:
         return self.model().bendCount
+
+    def getFoldNodes(self) -> list[FoldNode]:
+        """The same nodes the GLB ships, so an angle refers to a real flap."""
+        return buildFoldNodes(self.model())
 
     def export(self, format: str) -> bytes:
         exporter = self.__exporters.get(format)

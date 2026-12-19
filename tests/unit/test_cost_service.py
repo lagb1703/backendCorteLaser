@@ -69,3 +69,47 @@ class TestCostService:
         
         result = await cost_service.getPrice(price_elements)
         assert result == 150.0
+
+    @pytest.mark.asyncio
+    async def test_get_price_uses_the_bend_variables(self, cost_service, mock_postgres):
+        cost_service.tree = None
+        mock_postgres.query = AsyncMock(return_value=[{
+            "estimatic": '"(folds * 1000) + (foldDegrees * 10) + (foldLength * 100) + blends"'
+        }])
+
+        price_elements = PriceElements(
+            materialPrice=100.0,
+            thicknessPrice=50.0,
+            area=2.0,
+            weight=1.5,
+            perimeter=10.0,
+            speed=10.0,
+            amount=1,
+            mtPrice=500,
+            blends=3,
+            folds=2,
+            foldDegrees=135.0,
+            foldLength=0.4,
+        )
+
+        result = await cost_service.getPrice(price_elements)
+        assert result == 2000 + 1350 + 40 + 3
+
+    @pytest.mark.asyncio
+    async def test_bend_variables_default_to_no_folds(self, cost_service, mock_postgres):
+        cost_service.tree = None
+        mock_postgres.query = AsyncMock(return_value=[{"estimatic": '"folds + foldDegrees + foldLength"'}])
+
+        price_elements = PriceElements(
+            materialPrice=100.0,
+            thicknessPrice=50.0,
+            area=2.0,
+            weight=1.5,
+            perimeter=10.0,
+            speed=10.0,
+            amount=1,
+            mtPrice=500,
+            blends=0,
+        )
+
+        assert await cost_service.getPrice(price_elements) == 0

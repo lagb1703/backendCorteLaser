@@ -167,3 +167,118 @@ class TestBitrix24:
                 "address": "123 Test St"
             }
             await bitrix24.addTask(payments)
+
+    def _mockBitrix(self, mock_client):
+        mock_search_response = MagicMock()
+        mock_search_response.status_code = 200
+        mock_search_response.json = MagicMock(return_value={
+            "result": [{
+                "ID": "1",
+                "NAME": "Test",
+                "LAST_NAME": "User",
+                "PHONE": [{"VALUE": 1234567890}],
+                "EMAIL": [{"VALUE": "test@example.com"}]
+            }]
+        })
+        mock_task_response = MagicMock()
+        mock_task_response.status_code = 200
+        mock_task_response.json = MagicMock(return_value={"result": "deal_123"})
+        instance = AsyncMock()
+        instance.post = AsyncMock(side_effect=[mock_search_response, mock_task_response])
+        mock_client.return_value.__aenter__.return_value = instance
+        return instance
+
+    @pytest.mark.asyncio
+    async def test_add_task_reports_the_bend_angles(self, bitrix24):
+        with patch("src.CmrModule.CmrApi.httpx.AsyncClient") as mock_client:
+            instance = self._mockBitrix(mock_client)
+            payments = {
+                "user": [{"identification": "12345678", "address": "123 Test St"}],
+                "items": [{
+                    "name": "file.dxf", "fileId": 1, "materialName": "Acrylic",
+                    "thicknessName": "3mm", "amount": 1,
+                    "bends": [
+                        {"part": 0, "bendLineIndex": 0, "occurrence": 0, "angle": 90.0, "length": 0.2},
+                        {"part": 0, "bendLineIndex": 1, "occurrence": 0, "angle": -45.5, "length": 0.1},
+                    ],
+                }],
+                "amount_in_cents": 10000,
+                "reference": "ref_123",
+                "billing": {"name": "Test User", "email": "test@example.com", "identification": "12345678"},
+                "address": "123 Test St"
+            }
+
+            await bitrix24.addTask(payments)
+
+            fields = instance.post.call_args_list[-1].kwargs["json"]["fields"]
+            assert "(dobleces: 90°, -45.5°)" in fields["COMMENTS"]
+            assert '"angle": 90.0' in fields["ADDITIONAL_INFO"]
+            assert '"bendLineIndex": 1' in fields["ADDITIONAL_INFO"]
+
+    @pytest.mark.asyncio
+    async def test_add_task_without_bends_keeps_the_item_line(self, bitrix24):
+        with patch("src.CmrModule.CmrApi.httpx.AsyncClient") as mock_client:
+            instance = self._mockBitrix(mock_client)
+            payments = {
+                "user": [{"identification": "12345678"}],
+                "items": [{"name": "file.dxf", "fileId": 1, "materialName": "Acrylic", "thicknessName": "3mm", "amount": 1}],
+                "amount_in_cents": 10000,
+                "reference": "ref_123",
+                "billing": {"name": "Test User", "email": "test@example.com", "identification": "12345678"},
+                "address": None
+            }
+
+            await bitrix24.addTask(payments)
+
+            fields = instance.post.call_args_list[-1].kwargs["json"]["fields"]
+            assert "dobleces" not in fields["COMMENTS"]
+            assert "Se recogerá en tienda" in fields["COMMENTS"]
+
+    @pytest.mark.asyncio
+    async def test_add_task_reads_bends_sent_as_json_text(self, bitrix24):
+        with patch("src.CmrModule.CmrApi.httpx.AsyncClient") as mock_client:
+            instance = self._mockBitrix(mock_client)
+            payments = {
+                "user": [{"identification": "12345678"}],
+                "items": [{
+                    "name": "file.dxf", "fileId": 1, "materialName": "Acrylic",
+                    "thicknessName": "3mm", "amount": 1,
+                    "bends": '[{"part": 0, "bendLineIndex": 0, "occurrence": 0, "angle": 45}]',
+                }],
+                "amount_in_cents": 10000,
+                "reference": "ref_123",
+            }
+
+            await bitrix24.addTask(payments)
+
+            fields = instance.post.call_args_list[-1].kwargs["json"]["fields"]
+            assert "(dobleces: 45°)" in fields["COMMENTS"]
+
+    @pytest.mark.asyncio
+    async def test_add_task_without_billing_falls_back_to_the_customer(self, bitrix24):
+        """El webhook solo trae el usuario y los items: el deal debe crearse igual."""
+        with patch("src.CmrModule.CmrApi.httpx.AsyncClient") as mock_client:
+            instance = self._mockBitrix(mock_client)
+            payments = {
+                "user": [{
+                    "identification": "12345678", "names": "Test", "lastNames": "User",
+                    "email": "test@example.com", "address": "123 Test St"
+                }],
+                "items": [{
+                    "name": "file.dxf", "fileId": 1, "materialName": "Acrylic",
+                    "thicknessName": "3mm", "amount": 1,
+                    "bends": [{"part": 0, "bendLineIndex": 0, "occurrence": 0, "angle": 90.0}],
+                }],
+                "amount_in_cents": 10000,
+                "reference": "ref_123",
+            }
+
+            await bitrix24.addTask(payments)
+
+            fields = instance.post.call_args_list[-1].kwargs["json"]["fields"]
+            assert "Nombre: Test User" in fields["COMMENTS"]
+            assert "Email: test@example.com" in fields["COMMENTS"]
+            assert "Identificación: 12345678" in fields["COMMENTS"]
+            assert "Dirección: 123 Test St" in fields["COMMENTS"]
+            assert "(dobleces: 90°)" in fields["COMMENTS"]
+            assert fields["CONTACT_ID"] == 1

@@ -12,6 +12,10 @@ class ExceptionsEnum(Enum):
     TOO_COMPLEX = "El archivo es demasiado complejo para procesarlo"
     UNSUPPORTED_EXTENSION = "Formato de archivo no soportado: :extension"
     EXPORT_FAILED = "No se pudo generar la vista del archivo :file"
+    UNKNOWN_BEND = "El doblez :bend no existe en el archivo :file"
+    DUPLICATED_BEND = "El doblez :bend está repetido"
+    INVALID_BEND_ANGLE = "El ángulo del doblez :bend debe estar entre -180 y 180 grados"
+    INVALID_AMOUNT = "La cantidad debe ser mayor a 0"
 
 
 class DxfLayers(Enum):

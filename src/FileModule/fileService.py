@@ -4,6 +4,7 @@ from src.FileModule.geometryAnalyzerCreator import (
 )
 from src.FileModule.storageService import StorageService, get_storage_service
 from src.FileModule.enums import ExceptionsEnum, FileSql, FolderName
+from src.FileModule.foldNodes import FoldNode
 from src.FileModule.interfaces import PriceElements
 from src.FileModule.costService import CostService, get_cost_service
 from src.MaterialModule.materialService import MaterialService, get_material_service
@@ -11,7 +12,7 @@ from src.UserModule.dtos import UserToken
 from fastapi import HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
 from typing import Any
-from src.FileModule.dtos import FileDb, PriceResponse
+from src.FileModule.dtos import BendInfo, BendsResponse, BendSelection, FileDb, PriceResponse
 from src.utils.PostgresClient import PostgresClient, get_postgres_client
 from io import BytesIO
 from pathlib import PurePath
@@ -235,6 +236,58 @@ class FileService:
             self.__logger.info(str(e))
             raise HTTPException(500, "")
 
+    async def getBends(self, id: str | int, user: UserToken) -> BendsResponse:
+        """Los dobleces del archivo, con la misma identidad que el GLB entrega."""
+        fileInfo = await self.getFileInfo(id, user)
+        geo = await self.__geometry(fileInfo)
+        nodes: list[FoldNode] = await run_in_threadpool(geo.getFoldNodes)
+        return BendsResponse(
+            bends=[self.__bendInfo(node, 0.0) for node in nodes if not node.isRoot]
+        )
+
+    def __bendAngles(
+        self, nodes: list[FoldNode], selections: list[BendSelection], fileName: str
+    ) -> dict[tuple[int, int, int], float]:
+        """Valida los ángulos contra los dobleces que el archivo realmente tiene."""
+        catalog = {
+            (node.part, node.bendLineIndex, node.occurrence)
+            for node in nodes
+            if not node.isRoot
+        }
+        angles: dict[tuple[int, int, int], float] = {}
+        for selection in selections:
+            key = selection.key
+            if key not in catalog:
+                raise HTTPException(
+                    422,
+                    ExceptionsEnum.UNKNOWN_BEND.value.replace(
+                        ":bend", selection.label
+                    ).replace(":file", fileName),
+                )
+            if key in angles:
+                raise HTTPException(
+                    422,
+                    ExceptionsEnum.DUPLICATED_BEND.value.replace(":bend", selection.label),
+                )
+            angles[key] = selection.angle
+        return angles
+
+    @staticmethod
+    def __bendInfo(node: FoldNode, angle: float) -> BendInfo:
+        return BendInfo(
+            part=node.part,
+            bendLineIndex=node.bendLineIndex,
+            occurrence=node.occurrence,
+            nodeId=node.nodeId,
+            parentId=node.parentId,
+            start=node.start,
+            end=node.end,
+            bendPivot=[float(value) for value in node.pivot],
+            axis=[float(value) for value in node.axis],
+            length=node.length,
+            angle=angle,
+        )
+
     async def getPrice(
         self,
         id: str | int,
@@ -242,11 +295,16 @@ class FileService:
         thicknessId: str,
         amount: int,
         user: UserToken,
+        bends: list[BendSelection] | None = None,
     ) -> PriceResponse:
+        if amount < 1:
+            raise HTTPException(422, ExceptionsEnum.INVALID_AMOUNT.value)
         fileInfo = await self.getFileInfo(id, user)
         geo = await self.__geometry(fileInfo)
         perimeter: float = await run_in_threadpool(geo.getPerimeter)
-        bends: int = await run_in_threadpool(geo.getBendCount)
+        blends: int = await run_in_threadpool(geo.getBendCount)
+        nodes: list[FoldNode] = await run_in_threadpool(geo.getFoldNodes)
+        angles = self.__bendAngles(nodes, bends or [], fileInfo.name)
         minX, minY, maxX, maxY = geo.getMinimumRectangle()
         area = (maxX - minX) * (maxY - minY)
         material = await self.__materialService.getMaterialById(materialId)
@@ -255,6 +313,19 @@ class FileService:
         )
         if thickness.speed is None:
             thickness.speed = 1.0
+        bendInfos: list[BendInfo] = []
+        folds = 0
+        foldDegrees = 0.0
+        foldLength = 0.0
+        for node in nodes:
+            if node.isRoot:
+                continue
+            angle = angles.get((node.part, node.bendLineIndex, node.occurrence), 0.0)
+            bendInfos.append(self.__bendInfo(node, angle))
+            if angle != 0.0:
+                folds += 1
+                foldDegrees += abs(angle)
+                foldLength += node.length
         p = PriceElements(
             materialPrice=material.price,
             thicknessPrice=thickness.price,
@@ -263,13 +334,25 @@ class FileService:
             perimeter=perimeter,
             speed=thickness.speed,
             amount=amount,
-            blends=bends,
+            blends=blends,
             mtPrice=thickness.mtPrice,
+            folds=folds,
+            foldDegrees=foldDegrees,
+            foldLength=foldLength,
         )
         price = await self.__costService.getPrice(p)
         price = ceil(price * 100) / 100
         price = max(price, 1500)
-        return PriceResponse(price=price, area=area, perimeter=perimeter)
+        return PriceResponse(
+            price=price,
+            area=area,
+            perimeter=perimeter,
+            blends=blends,
+            folds=folds,
+            foldDegrees=foldDegrees,
+            foldLength=foldLength,
+            bends=bendInfos,
+        )
 
     async def setPriceCalculator(self, exp: str) -> None:
         await self.__costService.setPriceCalculator(exp)

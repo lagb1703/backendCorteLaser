@@ -1,6 +1,7 @@
 from fastapi import APIRouter, UploadFile, Depends, HTTPException
 from src.UserModule.dtos import UserToken
 from src.FileModule.fileService import FileService, get_file_service
+from src.FileModule.dtos import BendsResponse, PriceResponse, QuoteRequest
 from src.UserModule import get_current_user, get_current_admin_user
 from typing import Annotated
 from src.autentification.Security import Security, get_security
@@ -74,16 +75,34 @@ async def deleteFile(
 ):
     await file_service.deleteFile(id, u)
     
+@router.get("/bends")
+async def getBends(
+    id: str,
+    u: Annotated[UserToken, Depends(get_current_user)],
+    file_service: Annotated[FileService, Depends(get_file_service)]
+)->BendsResponse:
+    return await file_service.getBends(id, u)
+
 @router.get("/price")
 async def getPrice(
     id: str,
     materialId: str,
     thicknessId: str,
-    amount: str,
+    amount: int,
     u: Annotated[UserToken, Depends(get_current_user)],
     file_service: Annotated[FileService, Depends(get_file_service)]
-):
-    return await file_service.getPrice(id, materialId, thicknessId, int(amount), u)
+)->PriceResponse:
+    return await file_service.getPrice(id, materialId, thicknessId, amount, u)
+
+@router.post("/quote")
+async def quotePrice(
+    quote: QuoteRequest,
+    u: Annotated[UserToken, Depends(get_current_user)],
+    file_service: Annotated[FileService, Depends(get_file_service)]
+)->PriceResponse:
+    return await file_service.getPrice(
+        quote.id, quote.materialId, quote.thicknessId, quote.amount, u, quote.bends
+    )
 
 @router.post("/price")
 async def setPriceCalculator(

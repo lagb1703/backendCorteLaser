@@ -2,8 +2,24 @@ import pytest
 from unittest.mock import AsyncMock, MagicMock
 from src.PaymentModule.paymentService import PaymentService
 from src.PaymentModule.dto import PaymentType, PaymentMethodWompi, ReferenceType, AcceptanceTokens, AcceptanceTokenType, DbPaymentType, BilingType, WompiTokenizerType
+from src.FileModule.dtos import BendInfo, BendSelection, PriceResponse
 from src.UserModule.dtos import UserToken
 from fastapi import HTTPException
+
+
+def pricedBends() -> PriceResponse:
+    """Una cotización con un doblez pedido (90°) y otro que quedó plano."""
+    def bend(lineIndex: int, nodeId: str, parentId: str, angle: float) -> BendInfo:
+        return BendInfo(
+            part=0, bendLineIndex=lineIndex, occurrence=0, nodeId=nodeId, parentId=parentId,
+            start=[0.1, 0.0, 0.005], end=[0.1, 0.2, 0.005],
+            bendPivot=[0.1, 0.1, 0.005], axis=[0.0, -1.0, 0.0], length=0.2, angle=angle,
+        )
+    return PriceResponse(
+        price=100.0, area=1.0, perimeter=1.0, blends=2, folds=1,
+        foldDegrees=90.0, foldLength=0.2,
+        bends=[bend(0, "son0", "father", 90.0), bend(1, "son1", "son0", 0.0)],
+    )
 
 
 class TestPaymentService:
@@ -109,6 +125,43 @@ class TestPaymentService:
         assert result == "pay_123"
 
     @pytest.mark.asyncio
+    async def test_make_payment_prices_and_stores_the_bend_angles(self, payment_service, mock_file_service, mock_wompi_wrapper, mock_postgres, sample_payment, sample_user_token):
+        sample_payment.items[0].bends = [
+            BendSelection(part=0, bendLineIndex=0, occurrence=0, angle=90)
+        ]
+        mock_file_service.getPrice = AsyncMock(return_value=pricedBends())
+        mock_wompi_wrapper.makePayment = AsyncMock(return_value=MagicMock(id="pay_123"))
+        mock_wompi_wrapper.verifyPayment = AsyncMock(return_value={"status": "APPROVED"})
+        mock_postgres.save = AsyncMock(return_value={"p_id": "db_pay_123"})
+
+        await payment_service.makePayment(sample_payment, sample_user_token)
+
+        # el precio se recalcula con los ángulos, no se confía en el frente
+        args = mock_file_service.getPrice.call_args.args
+        assert [bend.angle for bend in args[5]] == [90.0]
+        assert sample_payment.amount_in_cents == 10000
+        # y solo los dobleces pedidos se guardan, con la longitud que se cotizó
+        saved = mock_postgres.save.call_args.args[1]
+        assert saved["items"][0]["bends"] == [
+            {"part": 0, "bendLineIndex": 0, "occurrence": 0, "angle": 90.0, "length": 0.2}
+        ]
+
+    @pytest.mark.asyncio
+    async def test_make_payment_without_bends_stores_no_folds(self, payment_service, mock_file_service, mock_wompi_wrapper, mock_postgres, sample_payment, sample_user_token):
+        flat = pricedBends()
+        for bend in flat.bends:
+            bend.angle = 0.0
+        mock_file_service.getPrice = AsyncMock(return_value=flat)
+        mock_wompi_wrapper.makePayment = AsyncMock(return_value=MagicMock(id="pay_123"))
+        mock_wompi_wrapper.verifyPayment = AsyncMock(return_value={"status": "APPROVED"})
+        mock_postgres.save = AsyncMock(return_value={"p_id": "db_pay_123"})
+
+        await payment_service.makePayment(sample_payment, sample_user_token)
+
+        assert mock_file_service.getPrice.call_args.args[5] == []
+        assert mock_postgres.save.call_args.args[1]["items"][0]["bends"] == []
+
+    @pytest.mark.asyncio
     async def test_until_not_get_pending_approved(self, payment_service, mock_wompi_wrapper):
         mock_wompi_wrapper.verifyPayment = AsyncMock(return_value={"status": "APPROVED"})
         result = await payment_service.untilNotGetPending("pay_123")
@@ -157,6 +210,42 @@ class TestPaymentService:
         await payment_service.webhook(mock_request, mock_response)
         mock_email_client.send.assert_called_once()
         mock_cmr_service.addTask.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_webhook_sends_the_bend_angles_to_the_crm(self, payment_service, mock_postgres, mock_email_client, mock_cmr_service):
+        from starlette.requests import Request
+        from starlette.responses import Response
+        import json
+
+        mock_request = MagicMock(spec=Request)
+        mock_request.body = AsyncMock(return_value=json.dumps({
+            "data": {
+                "transaction": {
+                    "status": "APPROVED",
+                    "reference": "ref_123",
+                    "customer_email": "customer@example.com",
+                    "amount_in_cents": 10000
+                }
+            }
+        }).encode())
+
+        mock_response = MagicMock(spec=Response)
+        mock_postgres.query = AsyncMock(return_value=[{
+            "FU_PA_PAYMENTPKG_GETPAYMENTINFOBYREFERENCE": json.dumps({
+                "items": [{
+                    "name": "file.dxf", "fileId": 1, "materialName": "Acrylic",
+                    "thicknessName": "3mm", "amount": 1,
+                    "bends": [{"part": 0, "bendLineIndex": 0, "occurrence": 0, "angle": 90.0, "length": 0.2}]
+                }],
+                "user": [{"email": "customer@example.com", "identification": "12345678"}]
+            })
+        }])
+
+        await payment_service.webhook(mock_request, mock_response)
+
+        sent = mock_cmr_service.addTask.call_args.args[0]
+        assert sent["items"][0]["bends"][0]["angle"] == 90.0
+        assert sent["items"][0]["bends"][0]["length"] == 0.2
 
     @pytest.mark.asyncio
     async def test_webhook_rejected(self, payment_service, mock_email_client):

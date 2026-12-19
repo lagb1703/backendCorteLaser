@@ -3,7 +3,7 @@ from typing import Any, Dict
 from src.UserModule.dtos import User
 import httpx
 from datetime import datetime
-from json import dumps
+from json import dumps, loads
 
 
 class CmrApi(ABC):
@@ -95,9 +95,21 @@ class Bitrix24(CmrApi):
 
     async def addTask(self, payments: dict[str, Any]) -> None:
         url: str = self._baseUrl + "crm.deal.add"
+        users: list[dict[str, Any]] = payments.get("user") or []
+        customer: dict[str, Any] = users[0] if users else {}
         user = await self.searchCustomerByDocument(
-            payments["user"][0].get("identification", "")
+            customer.get("identification", "")
         )
+        # El webhook solo conoce al usuario y los items del pago; la facturación
+        # y la dirección llegan cuando el frente las envía, así que se completan
+        # con los datos del cliente para que el deal siempre se pueda crear.
+        billing: dict[str, Any] = payments.get("billing") or {}
+        billingName = billing.get("name") or (
+            f"{customer.get('names', '')} {customer.get('lastNames', '')}".strip()
+        )
+        billingEmail = billing.get("email") or customer.get("email", "")
+        billingIdentification = billing.get("identification") or customer.get("identification", "")
+        address = payments.get("address") or customer.get("address") or ""
         details: str = "Detalles de la compra:\n"
         items: list[dict[str, Any]] = payments.get("items", [])
         amount_in_cents = payments["amount_in_cents"]
@@ -108,16 +120,16 @@ class Bitrix24(CmrApi):
             materialName = info.get("materialName")
             thicknessName = info.get("thicknessName")
             amount_i = info.get("amount")
-            details += f'- Archivo: {name} (ID: {fileId}) (material: {materialName}) (espesor: {thicknessName}) (cantidad: {amount_i})\n'
-        details += f"información sobre facturación:\nNombre: {payments['billing']['name']}\nEmail: {payments['billing']['email']}\nIdentificación: {payments['billing']['identification']}\n"
-        if payments["address"]:
-            details += f"información sobre envío:\nDirección: {payments['address']}"
+            details += f'- Archivo: {name} (ID: {fileId}) (material: {materialName}) (espesor: {thicknessName}) (cantidad: {amount_i}){self.__bendDetails(info)}\n'
+        details += f"información sobre facturación:\nNombre: {billingName}\nEmail: {billingEmail}\nIdentificación: {billingIdentification}\n"
+        if address:
+            details += f"información sobre envío:\nDirección: {address}"
         else:
             details += "información sobre envío:\nSe recogerá en tienda"
         data: dict[str, Any] = {
             "fields": {
                 "UF_CRM_1705079121953": reference,
-                "UF_CRM_1705082852859": payments["user"][0].get("address", ""),
+                "UF_CRM_1705082852859": customer.get("address", ""),
                 "UF_CRM_1707322834825": "213",
                 "TITLE": "(Ignorar prueba desde API) Nueva venta desde la web",
                 "TYPE_ID": "COMPLEX",
@@ -144,3 +156,28 @@ class Bitrix24(CmrApi):
         }
         async with httpx.AsyncClient(timeout=15.0) as client:
             response = await client.post(url, json=data)
+
+    @staticmethod
+    def __bendDetails(info: dict[str, Any]) -> str:
+        """Los ángulos de los dobleces del item, para que producción los vea."""
+        bends: Any = info.get("bends") or []
+        if isinstance(bends, str):
+            try:
+                bends = loads(bends)
+            except Exception:
+                bends = []
+        if isinstance(bends, dict):
+            bends = [bends]
+        angles: list[float] = []
+        for bend in bends:
+            if not isinstance(bend, dict):
+                continue
+            try:
+                angle = float(bend.get("angle", 0))
+            except (TypeError, ValueError):
+                continue
+            if angle != 0.0:
+                angles.append(angle)
+        if not angles:
+            return ""
+        return " (dobleces: " + ", ".join(f"{angle:g}°" for angle in angles) + ")"

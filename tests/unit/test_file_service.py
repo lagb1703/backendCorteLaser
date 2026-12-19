@@ -2,10 +2,12 @@ import pytest
 from unittest.mock import AsyncMock, MagicMock
 from src.FileModule.fileService import FileService
 from src.FileModule.storageService import StorageService
-from src.FileModule.dtos import FileDb, PriceResponse
+from src.FileModule.dtos import BendSelection, FileDb, PriceResponse
+from src.FileModule.implements import ShapelyAnalyzer
 from src.UserModule.dtos import UserToken
 from fastapi import HTTPException, UploadFile
 from io import BytesIO
+from shapely.geometry import LineString, MultiLineString, Polygon
 
 
 class TestFileService:
@@ -345,4 +347,143 @@ class TestFileService:
         assert elements.blends == 3
         assert elements.perimeter == 1.56
         assert result.perimeter == 1.56
+
+    # ------------------------------------------------------------------ dobleces
+
+    def _foldedPlateNodes(self):
+        """A 30x10 plate with two bend lines: father, son0 (line 0), son1 (line 1)."""
+        analyzer = ShapelyAnalyzer(
+            [
+                Polygon([(0, 0), (30, 0), (30, 10), (0, 10)]),
+                MultiLineString([LineString([(10, 0), (10, 10)])]),
+                MultiLineString([LineString([(20, 0), (20, 10)])]),
+            ]
+        )
+        return analyzer.getFoldNodes()
+
+    def _mockPrice(
+        self, mock_postgres, mock_storage, mock_creator, mock_material_service,
+        mock_cost_service, nodes, blends=2, price=2000.0,
+    ):
+        mock_postgres.query = AsyncMock(return_value=self._file_row())
+        mock_storage.download = MagicMock(return_value=b"wkb")
+        geo = mock_creator.createGeometry.return_value
+        geo.getPerimeter = MagicMock(return_value=1.56)
+        geo.getBendCount = MagicMock(return_value=blends)
+        geo.getFoldNodes = MagicMock(return_value=nodes)
+        geo.getMinimumRectangle = MagicMock(return_value=(0, 0, 1, 1))
+        mock_material_service.getMaterialById = AsyncMock(return_value=MagicMock(price=100.0, weight=1.5))
+        mock_material_service.getMtByMaterialIdAndThicknessId = AsyncMock(
+            return_value=MagicMock(price=50.0, speed=10.0, mtPrice=5)
+        )
+        mock_cost_service.getPrice = AsyncMock(return_value=price)
+        return geo
+
+    @pytest.mark.asyncio
+    async def test_quote_sends_the_chosen_angles_to_the_price(
+        self, file_service, mock_postgres, mock_storage, mock_creator, mock_material_service, mock_cost_service, sample_user_token
+    ):
+        nodes = self._foldedPlateNodes()
+        self._mockPrice(mock_postgres, mock_storage, mock_creator, mock_material_service, mock_cost_service, nodes)
+        bends = [
+            BendSelection(part=0, bendLineIndex=0, occurrence=0, angle=90),
+            BendSelection(part=0, bendLineIndex=1, occurrence=0, angle=-45),
+        ]
+
+        result = await file_service.getPrice("1", "1", "1", 1, sample_user_token, bends)
+
+        elements = mock_cost_service.getPrice.call_args.args[0]
+        assert elements.blends == 2
+        assert elements.folds == 2
+        assert elements.foldDegrees == 135.0
+        assert elements.foldLength == pytest.approx(20.0)
+        assert result.folds == 2
+        assert [bend.angle for bend in result.bends] == [90.0, -45.0]
+        assert [bend.nodeId for bend in result.bends] == ["son0", "son1"]
+
+    @pytest.mark.asyncio
+    async def test_quote_without_bends_does_not_charge_folds(
+        self, file_service, mock_postgres, mock_storage, mock_creator, mock_material_service, mock_cost_service, sample_user_token
+    ):
+        nodes = self._foldedPlateNodes()
+        self._mockPrice(mock_postgres, mock_storage, mock_creator, mock_material_service, mock_cost_service, nodes)
+
+        result = await file_service.getPrice("1", "1", "1", 1, sample_user_token)
+
+        elements = mock_cost_service.getPrice.call_args.args[0]
+        assert elements.folds == 0
+        assert elements.foldDegrees == 0.0
+        assert elements.foldLength == 0.0
+        assert [bend.angle for bend in result.bends] == [0.0, 0.0]
+
+    @pytest.mark.asyncio
+    async def test_quote_only_charges_the_folds_the_customer_picked(
+        self, file_service, mock_postgres, mock_storage, mock_creator, mock_material_service, mock_cost_service, sample_user_token
+    ):
+        nodes = self._foldedPlateNodes()
+        self._mockPrice(mock_postgres, mock_storage, mock_creator, mock_material_service, mock_cost_service, nodes)
+        bends = [BendSelection(part=0, bendLineIndex=1, occurrence=0, angle=30)]
+
+        result = await file_service.getPrice("1", "1", "1", 1, sample_user_token, bends)
+
+        elements = mock_cost_service.getPrice.call_args.args[0]
+        assert elements.folds == 1
+        assert elements.foldDegrees == 30.0
+        assert elements.foldLength == pytest.approx(10.0)
+        assert [bend.angle for bend in result.bends] == [0.0, 30.0]
+
+    @pytest.mark.asyncio
+    async def test_quote_rejects_a_bend_the_file_does_not_have(
+        self, file_service, mock_postgres, mock_storage, mock_creator, mock_material_service, mock_cost_service, sample_user_token
+    ):
+        nodes = self._foldedPlateNodes()
+        self._mockPrice(mock_postgres, mock_storage, mock_creator, mock_material_service, mock_cost_service, nodes)
+        bends = [BendSelection(part=0, bendLineIndex=9, occurrence=0, angle=90)]
+
+        with pytest.raises(HTTPException) as exc_info:
+            await file_service.getPrice("1", "1", "1", 1, sample_user_token, bends)
+        assert exc_info.value.status_code == 422
+        assert "no existe" in exc_info.value.detail
+
+    @pytest.mark.asyncio
+    async def test_quote_rejects_a_repeated_bend(
+        self, file_service, mock_postgres, mock_storage, mock_creator, mock_material_service, mock_cost_service, sample_user_token
+    ):
+        nodes = self._foldedPlateNodes()
+        self._mockPrice(mock_postgres, mock_storage, mock_creator, mock_material_service, mock_cost_service, nodes)
+        bends = [
+            BendSelection(part=0, bendLineIndex=0, occurrence=0, angle=90),
+            BendSelection(part=0, bendLineIndex=0, occurrence=0, angle=45),
+        ]
+
+        with pytest.raises(HTTPException) as exc_info:
+            await file_service.getPrice("1", "1", "1", 1, sample_user_token, bends)
+        assert exc_info.value.status_code == 422
+        assert "repetido" in exc_info.value.detail
+
+    @pytest.mark.asyncio
+    async def test_quote_rejects_a_non_positive_amount(
+        self, file_service, sample_user_token
+    ):
+        with pytest.raises(HTTPException) as exc_info:
+            await file_service.getPrice("1", "1", "1", 0, sample_user_token)
+        assert exc_info.value.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_get_bends_lists_the_folds_of_the_file(
+        self, file_service, mock_postgres, mock_storage, mock_creator, sample_user_token
+    ):
+        mock_postgres.query = AsyncMock(return_value=self._file_row())
+        mock_storage.download = MagicMock(return_value=b"wkb")
+        mock_creator.createGeometry.return_value.getFoldNodes = MagicMock(
+            return_value=self._foldedPlateNodes()
+        )
+
+        result = await file_service.getBends("1", sample_user_token)
+
+        assert [bend.nodeId for bend in result.bends] == ["son0", "son1"]
+        assert [bend.bendLineIndex for bend in result.bends] == [0, 1]
+        assert [bend.angle for bend in result.bends] == [0.0, 0.0]
+        assert result.bends[0].length == pytest.approx(10.0)
+        assert result.bends[0].parentId == "father"
 

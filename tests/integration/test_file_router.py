@@ -6,7 +6,7 @@ from src.UserModule.dtos import UserToken
 from src.FileModule.fileService import get_file_service
 from src.autentification.Security import get_security
 from src.UserModule.UserService import get_user_service
-from src.FileModule.dtos import FileDb
+from src.FileModule.dtos import BendInfo, BendsResponse, FileDb, PriceResponse
 
 
 class TestFileRouter:
@@ -29,7 +29,14 @@ class TestFileRouter:
         service.getFile = AsyncMock()
         service.getImage = AsyncMock()
         service.deleteFile = AsyncMock()
-        service.getPrice = AsyncMock(return_value=MagicMock(price=1500.0))
+        service.getPrice = AsyncMock(return_value=PriceResponse(price=1500.0, area=1.0, perimeter=1.0))
+        service.getBends = AsyncMock(return_value=BendsResponse(bends=[
+            BendInfo(
+                part=0, bendLineIndex=0, occurrence=0, nodeId="son0", parentId="father",
+                start=[0.1, 0.0, 0.005], end=[0.1, 0.1, 0.005],
+                bendPivot=[0.1, 0.05, 0.005], axis=[0.0, -1.0, 0.0], length=0.1,
+            )
+        ]))
         service.setPriceCalculator = AsyncMock()
         service.getPriceEstimate = AsyncMock(return_value="price + 100")
         return service
@@ -153,6 +160,112 @@ class TestFileRouter:
                 assert response.status_code == 200
         finally:
             app.dependency_overrides.clear()
+
+    @pytest.mark.asyncio
+    async def test_get_bends(self, mock_file_service, mock_security):
+        app.dependency_overrides[get_file_service] = lambda: mock_file_service
+        app.dependency_overrides[get_security] = lambda: mock_security
+        try:
+            transport = ASGITransport(app=app)
+            async with AsyncClient(transport=transport, base_url="http://test") as client:
+                response = await client.get(
+                    "/api/file/bends?id=1",
+                    headers={"Authorization": "Bearer test_token"}
+                )
+                assert response.status_code == 200
+                assert response.json()["bends"][0]["nodeId"] == "son0"
+        finally:
+            app.dependency_overrides.clear()
+
+    @pytest.mark.asyncio
+    async def test_quote_price_sends_the_bend_angles(self, mock_file_service, mock_security):
+        app.dependency_overrides[get_file_service] = lambda: mock_file_service
+        app.dependency_overrides[get_security] = lambda: mock_security
+        try:
+            transport = ASGITransport(app=app)
+            async with AsyncClient(transport=transport, base_url="http://test") as client:
+                response = await client.post(
+                    "/api/file/quote",
+                    json={
+                        "id": "1", "materialId": "1", "thicknessId": "1", "amount": 2,
+                        "bends": [{"part": 0, "bendLineIndex": 0, "occurrence": 0, "angle": 90}]
+                    },
+                    headers={"Authorization": "Bearer test_token"}
+                )
+                assert response.status_code == 200
+                args = mock_file_service.getPrice.call_args.args
+                assert args[:4] == ("1", "1", "1", 2)
+                assert args[5][0].angle == 90
+        finally:
+            app.dependency_overrides.clear()
+
+    @pytest.mark.asyncio
+    async def test_quote_price_without_bends_is_still_valid(self, mock_file_service, mock_security):
+        app.dependency_overrides[get_file_service] = lambda: mock_file_service
+        app.dependency_overrides[get_security] = lambda: mock_security
+        try:
+            transport = ASGITransport(app=app)
+            async with AsyncClient(transport=transport, base_url="http://test") as client:
+                response = await client.post(
+                    "/api/file/quote",
+                    json={"id": "1", "materialId": "1", "thicknessId": "1", "amount": 1},
+                    headers={"Authorization": "Bearer test_token"}
+                )
+                assert response.status_code == 200
+        finally:
+            app.dependency_overrides.clear()
+
+    @pytest.mark.asyncio
+    async def test_quote_price_rejects_an_angle_out_of_range(self, mock_file_service, mock_security):
+        app.dependency_overrides[get_file_service] = lambda: mock_file_service
+        app.dependency_overrides[get_security] = lambda: mock_security
+        try:
+            transport = ASGITransport(app=app)
+            async with AsyncClient(transport=transport, base_url="http://test") as client:
+                response = await client.post(
+                    "/api/file/quote",
+                    json={
+                        "id": "1", "materialId": "1", "thicknessId": "1", "amount": 1,
+                        "bends": [{"part": 0, "bendLineIndex": 0, "occurrence": 0, "angle": 270}]
+                    },
+                    headers={"Authorization": "Bearer test_token"}
+                )
+                assert response.status_code == 422
+        finally:
+            app.dependency_overrides.clear()
+
+    @pytest.mark.asyncio
+    async def test_quote_price_rejects_a_bend_the_file_does_not_have(self, mock_file_service, mock_security):
+        from fastapi import HTTPException
+        mock_file_service.getPrice = AsyncMock(
+            side_effect=HTTPException(422, "El doblez 0-9-0 no existe en el archivo test.dxf")
+        )
+        app.dependency_overrides[get_file_service] = lambda: mock_file_service
+        app.dependency_overrides[get_security] = lambda: mock_security
+        try:
+            transport = ASGITransport(app=app)
+            async with AsyncClient(transport=transport, base_url="http://test") as client:
+                response = await client.post(
+                    "/api/file/quote",
+                    json={
+                        "id": "1", "materialId": "1", "thicknessId": "1", "amount": 1,
+                        "bends": [{"part": 0, "bendLineIndex": 9, "occurrence": 0, "angle": 90}]
+                    },
+                    headers={"Authorization": "Bearer test_token"}
+                )
+                assert response.status_code == 422
+        finally:
+            app.dependency_overrides.clear()
+
+    @pytest.mark.asyncio
+    async def test_quote_price_without_auth(self):
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.post(
+                "/api/file/quote",
+                json={"id": "1", "materialId": "1", "thicknessId": "1", "amount": 1}
+            )
+            assert response.status_code in [401, 403]
 
     @pytest.mark.asyncio
     async def test_set_price_calculator(self, mock_file_service, mock_admin_security, mock_user_service):

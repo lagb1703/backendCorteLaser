@@ -2,7 +2,8 @@ from src.utils.PostgresClient import PostgresClient, get_postgres_client
 from src.UserModule.dtos import UserToken
 from src.FileModule.fileService import FileService, get_file_service
 from src.PaymentModule.wompiWrapper import WompiWrapper
-from src.PaymentModule.dto import PaymentMethodType, AcceptanceTokens, PaymentType, DbPaymentType
+from src.PaymentModule.dto import PaymentMethodType, AcceptanceTokens, PaymentType, DbPaymentType, ReferenceType
+from src.FileModule.dtos import PriceResponse
 from typing import Any
 from fastapi import Response, Request
 from src.PaymentModule.enums import PaymentStatus, PaymentSql
@@ -46,20 +47,41 @@ class PaymentService:
                 return {}
         return raw
         
-    async def __makeDatabsePayment(self, payment: PaymentType, amount: int, user: UserToken) -> str:
+    async def __makeDatabsePayment(self, payment: PaymentType, items: list[dict[str, Any]]) -> str:
         try:
             data: dict[str, Any] = {
                 "p_id": payment.id,
                 "status": payment.status,
                 "reference": payment.reference,
-                "items": [r.model_dump() for r in payment.items],
+                "items": items,
                 "paymentMethodId": payment.paymentMethodId
             }
             return (await self.__postgres.save(PaymentSql.savePayment.value, data))["p_id"]
         except Exception as e:
             print(e)
             raise
-        
+
+    @staticmethod
+    def __itemData(item: ReferenceType, filePrice: PriceResponse) -> dict[str, Any]:
+        """El item tal como se cotizó: los dobleces pedidos, con su longitud.
+
+        Se guardan con el pago porque el deal del CRM se crea después, cuando
+        Wompi confirma, y para entonces el frente ya no está.
+        """
+        data: dict[str, Any] = item.model_dump()
+        data["bends"] = [
+            {
+                "part": bend.part,
+                "bendLineIndex": bend.bendLineIndex,
+                "occurrence": bend.occurrence,
+                "angle": bend.angle,
+                "length": bend.length,
+            }
+            for bend in filePrice.bends
+            if bend.angle != 0.0
+        ]
+        return data
+
     async def getPaymentMethods(self) -> list[PaymentMethodType]:
         try:
             rows = await self.__postgres.query(PaymentSql.getAllPaymentMethods.value, [])
@@ -75,15 +97,19 @@ class PaymentService:
         payment.userId = user.id
         payment.reference = uuid.uuid4().hex
         price = 0
+        items: list[dict[str, Any]] = []
         for i in payment.items:
-            filePrice = await self.__fileService.getPrice(i.fileId, i.materialId, i.thicknessId, i.amount, user)
+            filePrice = await self.__fileService.getPrice(
+                i.fileId, i.materialId, i.thicknessId, i.amount, user, i.bends
+            )
             price += filePrice.price
+            items.append(self.__itemData(i, filePrice))
         price = int(price * 100)
         payment.amount_in_cents = price
         result = await self.__wompiWrapper.makePayment(payment, user.email)
         payment.id = result.id
         payment.status = await self.verifyPayment(result.id)
-        await self.__makeDatabsePayment(payment, price, user)
+        await self.__makeDatabsePayment(payment, items)
         if payment.status == PaymentStatus.APPROVED.value:
             return result.id
         email = EmailMessage()

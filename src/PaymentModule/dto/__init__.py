@@ -2,6 +2,7 @@ from pydantic import BaseModel, model_validator, Field, EmailStr
 from typing import Literal, Annotated
 from fastapi import HTTPException
 from src.PaymentModule.enums import ExceptionsEnum
+from src.FileModule.dtos import BendSelection
 import re
 
 class ReferenceType(BaseModel):
@@ -9,6 +10,9 @@ class ReferenceType(BaseModel):
     thicknessId: Annotated[str, Field(examples=["1"])]
     fileId: Annotated[str, Field(examples=["1"])]
     amount: Annotated[int, Field(examples=[1])]
+    # Los dobleces que el cliente eligió para este archivo; se cobran y se
+    # guardan con el pago para que el CRM los reciba cuando se apruebe.
+    bends: list[BendSelection] = []
     
 class BilingType(BaseModel):
     name: Annotated[str, Field(examples=["Pedro Pérez"])]
